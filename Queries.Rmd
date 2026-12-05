@@ -1,0 +1,437 @@
+---
+title: "DS320_Final_Project"
+author: "Jay Cush, Will Hodes, Mason S"
+date: "2026-12-05"
+output: html_document
+---
+
+
+```{r}
+#Load the packages
+library(DBI)
+library(RSQLite)
+library(readr)
+
+#import the datasets
+draft <- read_csv(file.choose())
+second_contracts <- read_csv(file.choose())
+
+```
+
+```{r}
+#make a database
+con <- dbConnect(SQLite(), ":memory:")
+
+#transfer both data frames into the database
+dbWriteTable(con, "draft", draft, overwrite = TRUE)
+
+dbWriteTable(con, "second_contracts", second_contracts, overwrite = TRUE)
+```
+
+
+```{r}
+dbListTables(con)
+
+dbListFields(con, "draft")
+
+dbListFields(con, "second_contracts")
+```
+
+```{r}
+#execute query
+draft_value_scores <- dbGetQuery(con, "
+
+WITH DraftPerformance AS (
+    SELECT
+        d.player,
+        d.tm AS drafted_team,
+        d.pos AS position,
+        d.draft_year,
+        d.rnd AS round,
+        d.pick,
+        COALESCE(c.inflated_apy, 0) AS second_contract
+    FROM draft d
+    LEFT JOIN second_contracts c
+        ON d.player = c.player
+        AND d.draft_year = c.draft_year
+        AND d.pick = c.draft_overall
+    WHERE d.draft_year BETWEEN 2000 AND 2021
+),
+
+RawScores AS (
+    SELECT *,
+        pick - AVG(pick) OVER () AS raw_draft_value,
+        second_contract - AVG(second_contract) OVER ()
+            AS raw_contract_value
+    FROM DraftPerformance
+),
+
+NormalizedScores AS (
+    SELECT *,
+        100.0 * (
+            raw_draft_value - MIN(raw_draft_value) OVER ()
+        ) / NULLIF(
+            MAX(raw_draft_value) OVER () -
+            MIN(raw_draft_value) OVER (), 0
+        ) AS draft_value_score,
+
+        100.0 * (
+            raw_contract_value - MIN(raw_contract_value) OVER ()
+        ) / NULLIF(
+            MAX(raw_contract_value) OVER () -
+            MIN(raw_contract_value) OVER (), 0
+        ) AS contract_value_score
+    FROM RawScores
+),
+
+OverallScores AS (
+    SELECT *,
+        (draft_value_score + contract_value_score) / 2.0
+            AS overall_draft_score
+    FROM NormalizedScores
+)
+
+SELECT
+    player,
+    drafted_team,
+    position,
+    draft_year,
+    round,
+    pick,
+    second_contract,
+    draft_value_score,
+    contract_value_score,
+    overall_draft_score
+FROM OverallScores
+ORDER BY overall_draft_score DESC
+
+")
+
+View(draft_value_scores)
+```
+
+```{r}
+#View dataset
+head(draft_value_scores, 10)
+
+summary(draft_value_scores)
+
+dim(draft_value_scores)
+```
+```{r}
+#remove duplicates
+duplicate_players <- dbGetQuery(con, "
+
+SELECT
+    player,
+    draft_year,
+    pick,
+    COUNT(*) AS occurrences
+FROM draft
+WHERE draft_year BETWEEN 2000 AND 2021
+GROUP BY player, draft_year, pick
+HAVING COUNT(*) > 1
+ORDER BY occurrences DESC
+
+")
+
+head(duplicate_players, 10)
+
+nrow(duplicate_players)
+nrow(draft_value_scores)
+```
+```{r}
+#clean the draft dataset
+
+##ensure that every drafted player is represented exactly once, since the original draaft dataset comtains multiple rows per player
+clean_draft <- dbGetQuery(con, "
+
+SELECT DISTINCT
+    player,
+    tm,
+    pos,
+    draft_year,
+    rnd,
+    pick
+FROM draft
+WHERE draft_year BETWEEN 2000 AND 2021
+
+")
+
+View(clean_draft)
+nrow(clean_draft)
+```
+
+
+```{r}
+#Check the second-contract dataset for duplicates
+duplicate_contracts <- dbGetQuery(con, "
+
+SELECT
+    player,
+    draft_year,
+    draft_overall,
+    COUNT(*) AS occurrences
+FROM second_contracts
+WHERE draft_year BETWEEN 2000 AND 2021
+    AND draft_overall IS NOT NULL
+GROUP BY player, draft_year, draft_overall
+HAVING COUNT(*) > 1
+
+")
+
+View(duplicate_contracts)
+nrow(duplicate_contracts)
+```
+```{r}
+#Verify the cleaned draft dataset
+remaining_duplicates <- dbGetQuery(con, "
+
+SELECT
+    player,
+    draft_year,
+    pick,
+    COUNT(*) AS occurrences
+FROM (
+    SELECT DISTINCT
+        player,
+        tm,
+        pos,
+        draft_year,
+        rnd,
+        pick
+    FROM draft
+    WHERE draft_year BETWEEN 2000 AND 2021
+)
+GROUP BY player, draft_year, pick
+HAVING COUNT(*) > 1
+
+")
+
+nrow(remaining_duplicates)
+```
+
+```{r}
+dbWriteTable(con, "clean_draft",
+             clean_draft, overwrite = TRUE)
+nrow(clean_draft)
+nrow(duplicate_contracts)
+nrow(remaining_duplicates)
+```
+cleaned dataset only contains 2861 unique players, when the draft brought approximately 5600, so it might be that we are excluding players who never received a second NFL contract, introducing selection bias into the team rankings
+```{r}
+#chekc the number of players per draft year
+draft_year_counts <- dbGetQuery(con, "
+
+SELECT
+    draft_year,
+    COUNT(*) AS total_players
+FROM (
+    SELECT DISTINCT
+        player,
+        tm,
+        pos,
+        draft_year,
+        rnd,
+        pick
+    FROM draft
+    WHERE draft_year BETWEEN 2000 AND 2021
+)
+GROUP BY draft_year
+ORDER BY draft_year
+
+")
+
+print(draft_year_counts)
+```
+
+```{r}
+draft_round_counts <- dbGetQuery(con, "
+
+SELECT
+    rnd,
+    COUNT(*) AS total_players
+FROM (
+    SELECT DISTINCT
+        player,
+        tm,
+        pos,
+        draft_year,
+        rnd,
+        pick
+    FROM draft
+    WHERE draft_year BETWEEN 2000 AND 2021
+)
+GROUP BY rnd
+ORDER BY rnd
+
+")
+
+print(draft_round_counts)
+```
+```{r}
+#rebuild draft_value_scores
+draft_value_scores <- dbGetQuery(con, "
+
+WITH DraftPerformance AS (
+    SELECT
+        d.player,
+        d.tm AS drafted_team,
+        d.pos AS position,
+        d.draft_year,
+        d.rnd AS round,
+        d.pick,
+        COALESCE(c.inflated_apy, 0) AS second_contract
+    FROM clean_draft d
+    LEFT JOIN second_contracts c
+        ON d.player = c.player
+        AND d.draft_year = c.draft_year
+        AND d.pick = c.draft_overall
+    WHERE d.draft_year BETWEEN 2000 AND 2021
+),
+
+RawScores AS (
+    SELECT *,
+        pick - AVG(pick) OVER () AS raw_draft_value,
+        second_contract - AVG(second_contract) OVER ()
+            AS raw_contract_value
+    FROM DraftPerformance
+),
+
+NormalizedScores AS (
+    SELECT *,
+        100.0 * (
+            raw_draft_value - MIN(raw_draft_value) OVER ()
+        ) / NULLIF(
+            MAX(raw_draft_value) OVER () -
+            MIN(raw_draft_value) OVER (), 0
+        ) AS draft_value_score,
+
+        100.0 * (
+            raw_contract_value - MIN(raw_contract_value) OVER ()
+        ) / NULLIF(
+            MAX(raw_contract_value) OVER () -
+            MIN(raw_contract_value) OVER (), 0
+        ) AS contract_value_score
+    FROM RawScores
+),
+
+OverallScores AS (
+    SELECT *,
+        (draft_value_score + contract_value_score) / 2.0
+            AS overall_draft_score
+    FROM NormalizedScores
+)
+
+SELECT
+    player,
+    drafted_team,
+    position,
+    draft_year,
+    round,
+    pick,
+    second_contract,
+    draft_value_score,
+    contract_value_score,
+    overall_draft_score
+FROM OverallScores
+ORDER BY overall_draft_score DESC
+
+")
+
+View(draft_value_scores)
+nrow(draft_value_scores)
+
+#save updated master dataset
+dbWriteTable(con, "draft_value_scores",
+             draft_value_scores, overwrite = TRUE)
+```
+
+```{r}
+#1. which nfl teams draft the best players?
+best_teams <- dbGetQuery(con, "
+
+SELECT
+    RANK() OVER (
+        ORDER BY AVG(second_contract) DESC
+    ) AS team_rank,
+    drafted_team,
+    COUNT(*) AS total_picks,
+    SUM(
+        CASE WHEN second_contract > 0 THEN 1 ELSE 0 END
+    ) AS second_contract_count,
+    ROUND(
+        100.0 * SUM(
+            CASE WHEN second_contract > 0 THEN 1 ELSE 0 END
+        ) / COUNT(*), 2
+    ) AS second_contract_rate,
+    ROUND(AVG(second_contract), 2) AS avg_second_contract
+FROM draft_value_scores
+GROUP BY drafted_team
+ORDER BY team_rank
+
+")
+
+View(best_teams)
+```
+
+```{r}
+#best drafting teams by position
+best_teams_position <- dbGetQuery(con, "
+
+SELECT
+    position,
+    RANK() OVER (
+        PARTITION BY position
+        ORDER BY AVG(second_contract) DESC
+    ) AS position_rank,
+    drafted_team,
+    COUNT(*) AS total_picks,
+    SUM(
+        CASE WHEN second_contract > 0 THEN 1 ELSE 0 END
+    ) AS second_contract_count,
+    ROUND(
+        100.0 * SUM(
+            CASE WHEN second_contract > 0 THEN 1 ELSE 0 END
+        ) / COUNT(*), 2
+    ) AS second_contract_rate,
+    ROUND(AVG(second_contract), 2) AS avg_second_contract
+FROM draft_value_scores
+GROUP BY position, drafted_team
+HAVING COUNT(*) >= 5
+ORDER BY position, position_rank
+
+")
+
+View(best_teams_position)
+```
+
+
+```{r}
+#2. What is the biggest draft steal?
+biggest_steals <- dbGetQuery(con, "
+
+SELECT
+    RANK() OVER (
+        ORDER BY overall_draft_score DESC
+    ) AS draft_steal_rank,
+    player,
+    drafted_team,
+    position,
+    draft_year,
+    round,
+    pick,
+    second_contract,
+    ROUND(draft_value_score, 2) AS draft_value_score,
+    ROUND(contract_value_score, 2) AS contract_value_score,
+    ROUND(overall_draft_score, 2) AS overall_draft_score
+FROM draft_value_scores
+WHERE second_contract > 0
+ORDER BY draft_steal_rank
+LIMIT 25
+
+")
+
+View(biggest_steals)
+```
+
