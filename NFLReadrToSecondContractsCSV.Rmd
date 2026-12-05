@@ -1,0 +1,64 @@
+---
+title: "NFL Analysis"
+author: "Mason"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: false
+    df-print: paged
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+
+library(nflreadr)
+library(dplyr)
+
+contracts <- load_contracts()
+```
+
+#finding column names in contracts database
+
+```{r Contracts}
+summary(contracts)
+head(contracts)
+```
+# selecting column we need
+
+```{r Contract Wrangling}
+contracts |>
+  select(player, position, team, year_signed, years, value, apy, apy_cap_pct, inflated_value, inflated_apy, inflated_guaranteed, guaranteed, draft_year, draft_round, draft_overall, draft_team, season_history, contract_history)
+```
+```{r second_contracts}
+second_contracts <- contracts |>
+  select(player, position, year_signed, value, inflated_value, apy, inflated_apy,
+         draft_year, draft_round, draft_overall, draft_team,) |>
+  arrange(player, draft_year, draft_overall, year_signed, desc(value)) |>
+  group_by(player, draft_year, draft_overall) |>
+  filter(first(year_signed) == first(draft_year)) |>
+  mutate(
+    contract_num = row_number(),
+    is_second_contract = !is.na(draft_year) & contract_num == 2,
+    years_after_draft  = year_signed - draft_year
+  ) |>
+  filter(contract_num == 2) |>
+  ungroup()
+
+second_contracts
+
+```
+
+#writing into csv
+
+```{r}
+library(readr)
+
+second_contracts |>
+  select(where(~ !is.list(.x))) |>
+  write_csv("second_contracts.csv")
+```
+
